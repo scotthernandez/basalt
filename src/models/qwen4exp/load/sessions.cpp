@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -164,10 +165,8 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: its streams failed", st.dev);
             return 1;
         }
-        if (context.adapters != nullptr && !context.adapters->upload(err)) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
-            return 1;
-        }
+        // The adapters' factors wait for the split search below: upload_for_cuts places each card's own layers
+        // (dense and expert) once the cut is known, instead of every card taking the whole dense bank here.
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
@@ -215,12 +214,12 @@ int sessions(Context& context) {
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
         }
         if (context.adapters != nullptr) {
-            bool ok = context.adapters->upload_experts(0, split_at[0], err);
-            for (const auto& st : stages) {
-                const basalt::core::OnDevice on(st->dev);
-                ok = ok && context.adapters->upload_experts(st->lb, st->le, err);
-            }
-            if (!ok) {
+            // One cut over the cards: card 0 takes [0, split_at[0]) and each stage its [lb, le), so each card holds
+            // only its own layers' factors (dense and expert), the embedding on card 0 and the head on the last stage.
+            std::vector<basalt::adapter::CardRange> cuts;
+            cuts.push_back({0, 0, split_at[0]});
+            for (const auto& st : stages) cuts.push_back({st->dev, st->lb, st->le});
+            if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {
                 basalt::log::error("basalt generate", "layer split: %s", err.c_str());
                 return 1;
             }

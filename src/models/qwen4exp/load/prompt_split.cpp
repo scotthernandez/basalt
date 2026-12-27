@@ -1,4 +1,5 @@
 #include "basalt/core/prompt_stage.hpp"
+#include "basalt/adapter/cuts.hpp"
 #include <future>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
@@ -50,11 +51,8 @@ int split_plan(Context& context) {
             }
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
-            if (off == nullptr && context.adapters != nullptr && !context.adapters->upload(err)) {
-                basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
-                err.clear();
-                off = "the adapters' factors on a tier card";
-            }
+            // The adapters' factors wait for the cut below (lo/hi): upload_for_cuts places each tier card's own
+            // layers once the cut is known, instead of every card taking the whole dense bank here.
             if (off == nullptr) pstages.push_back(std::move(st));
         }
         if (off != nullptr) {
@@ -257,6 +255,20 @@ int prompt_split(Context& context) {
                 st.lo = lo_i;
                 st.hi = hi_i;
                 split_cuts.push_back(lo_i);
+            }
+            // One cut over the cards (card 0 first, then the tier cards in layer order): each card holds only its
+            // own layers' factors, the embedding on card 0 and the head on the last card. A card whose cut is empty
+            // takes nothing. Failure turns the prompt split off, as the old per-card upload did.
+            if (context.adapters != nullptr) {
+                std::vector<basalt::adapter::CardRange> cuts;
+                cuts.push_back({0, 0, n > 1 ? first[1] : (int) g.n_layers});
+                for (size_t i = 1; i < n; ++i)
+                    cuts.push_back({pstages[n - 1 - i]->dev, first[i], i + 1 < n ? first[i + 1] : (int) g.n_layers});
+                if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {
+                    basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
+                    err.clear();
+                    ok = false;
+                }
             }
             std::vector<std::unique_ptr<PromptStage>> kept;
             for (size_t j = 0; j < pstages.size(); ++j) {
