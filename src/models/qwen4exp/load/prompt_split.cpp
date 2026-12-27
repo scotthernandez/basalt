@@ -256,22 +256,6 @@ int prompt_split(Context& context) {
                 st.hi = hi_i;
                 split_cuts.push_back(lo_i);
             }
-            // One cut over the cards (card 0 first, then the tier cards in layer order): each card holds only its
-            // own layers' factors, the embedding on card 0 and the head on the last card. A card whose cut is empty
-            // takes nothing. Failure turns the prompt split off, as the old per-card upload did.
-            if (context.adapters != nullptr) {
-                int main_dev = 0;
-                (void) cudaGetDevice(&main_dev);
-                std::vector<basalt::adapter::CardRange> cuts;
-                cuts.push_back({main_dev, 0, n > 1 ? first[1] : (int) g.n_layers});
-                for (size_t i = 1; i < n; ++i)
-                    cuts.push_back({pstages[n - 1 - i]->dev, first[i], i + 1 < n ? first[i + 1] : (int) g.n_layers});
-                if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {
-                    basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
-                    err.clear();
-                    ok = false;
-                }
-            }
             std::vector<std::unique_ptr<PromptStage>> kept;
             for (size_t j = 0; j < pstages.size(); ++j) {
                 const size_t card = n - 1 - j;
@@ -280,10 +264,26 @@ int prompt_split(Context& context) {
                 if (hi_i > lo_i) kept.push_back(std::move(pstages[j]));
             }
             pstages = std::move(kept);
+            // One cut over the filtered non-empty stages (matching adapters_placed 1:1): card 0 holds [0, back()->lo),
+            // each tier card holds its [lo, hi) in ascending layer order. Failure turns the prompt split off.
+            if (!pstages.empty() && context.adapters != nullptr) {
+                int main_dev = 0;
+                (void) cudaGetDevice(&main_dev);
+                std::vector<basalt::adapter::CardRange> cuts;
+                cuts.push_back({main_dev, 0, pstages.back()->lo});
+                for (auto it = pstages.rbegin(); it != pstages.rend(); ++it)
+                    cuts.push_back({(*it)->dev, (*it)->lo, (*it)->hi});
+                if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {
+                    basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
+                    err.clear();
+                    pstages.clear();
+                    ok = false;
+                }
+            }
             if (pstages.empty()) {
-                basalt::core::log_prompt_split_off("basalt generate", "peer link is too narrow for prompt layers");
+                if (ok) basalt::core::log_prompt_split_off("basalt generate", "peer link is too narrow for prompt layers");
                 ok = false;
-            } else {
+            } else if (ok) {
                 split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0],
                                                         basalt::model::stage_tuning_on(!o.gpus.given.empty(),
                                                                                        (int) pstages.size(), o.reproducible));

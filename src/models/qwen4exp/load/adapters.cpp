@@ -66,9 +66,9 @@ bool adapters_placed(const Context& context, std::string& err) {
             prompt.push_back({(*it)->dev, (*it)->lo, (*it)->hi});
         if (!bank->holds_for_cuts(prompt, layers, false, err)) return false;
     }
-    if (context.peer->valid()) {
+    if (context.peer->valid() && bank->experts()) {
         const basalt::core::OnDevice here(context.peer->device());
-        if (!bank->holds(0, layers, bank->experts(), err)) return false;
+        if (!bank->holds(0, layers, true, err)) return false;
     }
     return true;
 }
