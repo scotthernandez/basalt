@@ -2,6 +2,7 @@
 // cannot take, or a start that cannot serve one, is refused at once.
 #include "context.hpp"
 
+#include "basalt/adapter/cuts.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -53,15 +54,21 @@ bool adapters_placed(const Context& context, std::string& err) {
     const basalt::adapter::Bank* bank = context.adapters;
     if (bank == nullptr) return true;
     const int64_t layers = context.g->n_layers;
-    const auto on = [&](int device, int64_t first, int64_t last, bool experts) {
-        const core::OnDevice here(device);
-        return bank->holds(first, last, experts, err);
-    };
-    bool ok = on(0, 0, *context.multi_gpu ? (*context.split_at)[0] : layers, true);
-    for (const auto& st : *context.stages) ok = ok && on(st->dev, st->lb, st->le, true);
-    for (const auto& st : *context.pstages) ok = ok && on(st->dev, st->lo, st->hi, false);   // (such a prompt keeps to the main card)
-    if (context.peer->valid()) ok = ok && on(context.peer->device(), 0, layers, true);
-    return ok;
+    // The decode cut: the main card's layers, then each stage's, in layer order. The prompt cut tiles the same
+    // layers over the main card and the prompt stages (pstages run last-card-first, so walk them backwards).
+    // upload_for_cuts places each layer's factors on the card that runs it, the embedding on card 0 and the head
+    // on the last card, and verifies the placement; the peer's experts run on the peer card alone.
+    std::vector<basalt::adapter::CardRange> decode{{0, 0, *context.multi_gpu ? (*context.split_at)[0] : layers}};
+    for (const auto& st : *context.stages) decode.push_back({st->dev, st->lb, st->le});
+    if (!bank->upload_for_cuts(decode, layers, err)) return false;
+    if (!context.pstages->empty()) {
+        std::vector<basalt::adapter::CardRange> prompt{{0, 0, (*context.pstages).back()->lo}};
+        for (auto it = context.pstages->rbegin(); it != context.pstages->rend(); ++it)
+            prompt.push_back({(*it)->dev, (*it)->lo, (*it)->hi});
+        if (!bank->upload_for_cuts(prompt, layers, err)) return false;
+    }
+    if (context.peer->valid() && !bank->upload_for_cuts({{context.peer->device(), 0, layers}}, layers, err)) return false;
+    return true;
 }
 
 }  // namespace basalt::models::qwen4exp::generate
