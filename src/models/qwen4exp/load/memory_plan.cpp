@@ -27,6 +27,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "context.hpp"
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
@@ -230,7 +231,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
                  const core::ModelGeometry* draft, int draft_spec, const engine_local::LayerSplit::DenseBytes& dense, uint64_t reserve, uint64_t slot, int64_t want,
                  const std::vector<std::pair<int32_t, int32_t>>& profile_order, model::MemoryPlan& p,
-                 int64_t& on_gpus_full, uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
+                 int64_t& on_gpus_full, const std::vector<basalt::adapter::Named>* adapters_named) {   // (`adapters_named`: the adapters' factors, priced per card by the cut below; nullptr: none)
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
@@ -254,10 +255,10 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     const bool pair = n == 2 && o.serve && o.batch > 1 && has_split_drafter &&
                       !o.reproducible && !o.vision_in_engine && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
-    std::vector<uint64_t> extra(n, 0);
+    std::vector<uint64_t> base_extra(n, 0);
     for (size_t i = 0; i < n; ++i)
-        extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
-                                      : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB + adapters;
+        base_extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
+                                      : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB;
     const int64_t floor = generate::elastic_kv_floor_cells(o, want, true);
     LayerSplit split;
     LayerSplit::Open in;
@@ -265,18 +266,41 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     in.k = K;
     in.max_context = want;
     in.kv_floor = floor;
-    in.room = [&](size_t i) -> uint64_t {
-        const uint64_t held = keep + extra[i];
-        return ask.cards[i].free > held ? ask.cards[i].free - held : 0;
-    };
-    split.set_open(in);
+    // The adapters' factors follow the cut (place_on_card: a layer's places on its card, the embedding on card 0, a
+    // head on the last), so price them per card and re-cut until the cut and its prices agree. The first pass prices
+    // none; each later pass prices the previous cut, and the room each card is cut over already holds its factors.
+    std::vector<uint64_t> adapter_bytes(n, 0), extra = base_extra;
     model::SplitKv kv;
-    const model::SplitSpec spec = split.bytes(o.gpus, kv, dense);
-    if (spec.layer.size() != (size_t) g.n_layers) {
-        p.reason = "qwen4exp: the dense weights by layer cannot be read from the pack";
-        return false;
+    model::SplitSpec spec;
+    model::SplitCut cut;
+    for (int pass = 0; pass < 4; ++pass) {
+        for (size_t i = 0; i < n; ++i) extra[i] = base_extra[i] + adapter_bytes[i];
+        in.room = [&](size_t i) -> uint64_t {
+            const uint64_t held = keep + extra[i];
+            return ask.cards[i].free > held ? ask.cards[i].free - held : 0;
+        };
+        split.set_open(in);
+        spec = split.bytes(o.gpus, kv, dense);
+        if (spec.layer.size() != (size_t) g.n_layers) {
+            p.reason = "qwen4exp: the dense weights by layer cannot be read from the pack";
+            return false;
+        }
+        p.cards.clear();   // plan_split push_backs one card per cut
+        cut = model::plan_split(o.gpus, ask.cards, spec, kv, p);
+        if (!cut.error.empty() || !adapters_named || adapters_named->empty()) break;
+        std::vector<basalt::adapter::CardRange> cuts;
+        for (size_t i = 0; i < cut.first.size(); ++i)
+            cuts.push_back({ask.cards[i].device, cut.first[i], i + 1 < cut.first.size() ? cut.first[i + 1] : (int64_t) g.n_layers});
+        std::vector<uint64_t> priced;
+        std::string why;
+        if (!basalt::adapter::cost_for_cuts(adapter_places(g), *adapters_named, cuts, priced, why)) {
+            p.reason = "qwen4exp: " + why;
+            return false;
+        }
+        if (priced == adapter_bytes) break;
+        adapter_bytes = std::move(priced);
     }
-    const model::SplitCut cut = model::plan_split(o.gpus, ask.cards, spec, kv, p);
+    for (size_t i = 0; i < n; ++i) extra[i] = base_extra[i] + adapter_bytes[i];   // runtime reports the final per-card prices
     // The cut estimates a layer at a time. Size each stage's full session range before pricing any KV floor or cache.
     // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
     for (size_t i = 0; i < p.cards.size(); ++i) {
@@ -783,7 +807,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     int64_t on_gpus_full = 0;
     if (split) {
         if (!split_cards(ask, o, srcs, g, active_draft, spec, k.split_dense, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
-                         adapters.dense + adapters.experts / n_cards))
+                         o.adapters.empty() ? nullptr : &o.adapters))
             return;
     } else {
         // the RAM copy of the experts and its mapping on the card
