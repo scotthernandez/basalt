@@ -91,7 +91,7 @@ void Prefill::set_tp_ple_share(TpPleShare* share) {
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
-                   void* stream, std::string& err, void* borrow, uint64_t borrow_bytes) {
+                   void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, int device) {
     detail::sync_dims(g);
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
@@ -99,7 +99,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || (!g.dense() && g.n_expert < 1) || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
-    cudaGetDevice(&m.device);
+    // The owning card, explicit: split stages pass their own; -1 (single-card callers) reads the current device.
+    if (device >= 0) m.device = device; else cudaGetDevice(&m.device);
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";

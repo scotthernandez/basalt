@@ -351,7 +351,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter, int device) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -359,7 +359,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
     }
     release_gpu_fn().store(&release_live_verifiers);
-    cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    // The owning card, explicit: a layer split's stage passes its own; -1 (single-card callers) reads the current device.
+    if (device >= 0) device_ = device; else cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     prepare_device();
     wt_ = &wt;
     g_ = &g;
@@ -616,9 +617,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (all_resident_ && tally_ == nullptr && g.n_layers > 0 && g.n_expert > 0) {
         const size_t tb = (size_t) g.n_layers * (size_t) g.n_expert * sizeof(uint32_t);
         if (cudaMalloc((void**) &tally_, tb) == cudaSuccess && cudaMemset(tally_, 0, tb) == cudaSuccess) {
-            int dev = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-            tally_add(dev, tally_, g.n_layers * g.n_expert);
+            tally_add(device_, tally_, g.n_layers * g.n_expert);
         } else {
             cudaGetLastError();
             if (tally_) cudaFree(tally_);

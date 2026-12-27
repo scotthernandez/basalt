@@ -74,7 +74,7 @@ int prefill(Context& context) {
         if (context.main_link_gbps != nullptr) prefill.set_link_gbps(*context.main_link_gbps);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
-                          borrow_bytes)) {
+                          borrow_bytes, 0)) {
             return fatal_start_error(err);
         }
         if (!o.mtp.empty()) {

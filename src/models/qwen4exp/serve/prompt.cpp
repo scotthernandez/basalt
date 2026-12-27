@@ -40,7 +40,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
             sbb = part_bytes(pf_parts[i + 1], pf_parts[i + 1].first);
         }
         if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
-                        err, sb, sbb)) {
+                        err, sb, sbb, st.dev)) {
             err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
@@ -49,7 +49,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
         const basalt::core::OnDevice on_tp(tp.dev);
         tp.sp.set_tp(&tp.pf_sync[1]);
         if (!tp.sp.init(tp.wt, g, tp.ss, srcp, &tp.cache, tp.host_res.data(), o.prefill_chunk, (void*) tp.stream,
-                        err, nullptr, 0)) {
+                        err, nullptr, 0, tp.dev)) {
             err = "TP=2 rank 1 prompt path: " + err;
             return err.find("do not fit") != std::string::npos ? 2 : 1;
         }
@@ -58,7 +58,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
     sp.set_link_gbps(main_link_gbps);
-    if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
+    if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes, 0))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
 }
@@ -476,7 +476,7 @@ int Engine::init_prompt() {
             st.sp.set_stage(st.lo, -1, nullptr);
             st.sp.set_link_gbps(st.link_gbps);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
-                            (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
+                            (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at), st.dev);
         }
         // Intermediate stages retain the draft window in the same two pinned buffers as the main card.
         ok = ok && (j == 0 || st.sp.reserve_hand_off(hand_rows, err));
