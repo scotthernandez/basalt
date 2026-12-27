@@ -13,6 +13,17 @@ the cut is not split, so its `m_.device()` is the only card there is.
 
 What to do when it fails: pass the card the caller already has - `layers()`'s `device` parameter,
 `split_card_body`'s `m_.device_of(card)`, or `PromptPath`'s `device_` captured at init.
+
+Qwen4exp: split stages run on their owning card (st.dev / gs.dev / tp.dev), so
+an adapter bank lookup (`adapter::window` / `adapter::chunk`, `adapters->slots`
+/ `on_card` / `host`, `kernels::adapter::*`) must name the card the caller runs
+on: the stored `m.device` / `v_.device_` set at `Prefill::init` /
+`Verifier::init`, or a peer's `device()`. A `cudaGetDevice` probe or a
+`.device()` accessor on a different object would silently resolve every card's
+bank slots on the current/main card. This check bans those as the device
+argument of adapter lookups in `src/models/qwen4exp/**/*.cpp`.
+
+CPU-only static check; no GPU, no build.
 """
 import pathlib
 import re
@@ -42,7 +53,7 @@ def split_args(text, open_paren):
     return args
 
 
-def check_file(path):
+def check_museglimmer_file(path):
     text = path.read_text()
     problems = []
     func = ""
@@ -67,11 +78,32 @@ def check_file(path):
     return problems
 
 
+Q_LOOKUP = re.compile(
+    r"(?:adapter::(?:window|chunk)|adapters->(?:slots|on_card|host)"
+    r"|kernels::adapter::(?:window|chunk|embed_window|embed_chunk|window_experts))"
+)
+Q_BAD_DEVICE = re.compile(r"cudaGetDevice|\.device\(\)")
+
+
+def check_qwen4exp_file(path):
+    problems = []
+    for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        if Q_LOOKUP.search(line) and Q_BAD_DEVICE.search(line):
+            problems.append(
+                f"{path}:{lineno}: adapter lookup resolves its card from the "
+                f"implicit current device; pass the stored m.device / "
+                f"v_.device_ (or the peer's device())"
+            )
+    return problems
+
+
 def main(argv):
     root = pathlib.Path(argv[1]) if len(argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
     problems = []
     for path in sorted((root / "src/models/museglimmer").glob("*.cpp")):
-        problems += check_file(path)
+        problems += check_museglimmer_file(path)
+    for path in sorted((root / "src/models/qwen4exp").rglob("*.cpp")):
+        problems += check_qwen4exp_file(path)
     for problem in problems:
         print(problem)
     if problems:
