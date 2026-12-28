@@ -260,8 +260,10 @@ int prompt_split(Context& context) {
             // own layers' factors, the embedding on card 0 and the head on the last card. A card whose cut is empty
             // takes nothing. Failure turns the prompt split off, as the old per-card upload did.
             if (context.adapters != nullptr) {
+                int main_dev = 0;
+                (void) cudaGetDevice(&main_dev);
                 std::vector<basalt::adapter::CardRange> cuts;
-                cuts.push_back({0, 0, n > 1 ? first[1] : (int) g.n_layers});
+                cuts.push_back({main_dev, 0, n > 1 ? first[1] : (int) g.n_layers});
                 for (size_t i = 1; i < n; ++i)
                     cuts.push_back({pstages[n - 1 - i]->dev, first[i], i + 1 < n ? first[i + 1] : (int) g.n_layers});
                 if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {

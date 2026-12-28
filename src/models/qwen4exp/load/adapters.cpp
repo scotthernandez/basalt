@@ -54,20 +54,22 @@ bool adapters_placed(const Context& context, std::string& err) {
     const basalt::adapter::Bank* bank = context.adapters;
     if (bank == nullptr) return true;
     const int64_t layers = context.g->n_layers;
-    // The decode cut: the main card's layers, then each stage's, in layer order. The prompt cut tiles the same
-    // layers over the main card and the prompt stages (pstages run last-card-first, so walk them backwards).
-    // upload_for_cuts places each layer's factors on the card that runs it, the embedding on card 0 and the head
-    // on the last card, and verifies the placement; the peer's experts run on the peer card alone.
-    std::vector<basalt::adapter::CardRange> decode{{0, 0, *context.multi_gpu ? (*context.split_at)[0] : layers}};
+    int main_dev = 0;
+    (void) cudaGetDevice(&main_dev);
+    // Pure post-check: verify the decode cut, prompt cut, and peer card hold their assigned factors.
+    std::vector<basalt::adapter::CardRange> decode{{main_dev, 0, *context.multi_gpu ? (*context.split_at)[0] : layers}};
     for (const auto& st : *context.stages) decode.push_back({st->dev, st->lb, st->le});
-    if (!bank->upload_for_cuts(decode, layers, err)) return false;
+    if (!bank->holds_for_cuts(decode, layers, bank->experts(), err)) return false;
     if (!context.pstages->empty()) {
-        std::vector<basalt::adapter::CardRange> prompt{{0, 0, (*context.pstages).back()->lo}};
+        std::vector<basalt::adapter::CardRange> prompt{{main_dev, 0, (*context.pstages).back()->lo}};
         for (auto it = context.pstages->rbegin(); it != context.pstages->rend(); ++it)
             prompt.push_back({(*it)->dev, (*it)->lo, (*it)->hi});
-        if (!bank->upload_for_cuts(prompt, layers, err)) return false;
+        if (!bank->holds_for_cuts(prompt, layers, false, err)) return false;
     }
-    if (context.peer->valid() && !bank->upload_for_cuts({{context.peer->device(), 0, layers}}, layers, err)) return false;
+    if (context.peer->valid()) {
+        const basalt::core::OnDevice here(context.peer->device());
+        if (!bank->holds(0, layers, bank->experts(), err)) return false;
+    }
     return true;
 }
 

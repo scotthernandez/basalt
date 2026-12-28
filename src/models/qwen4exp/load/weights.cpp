@@ -327,8 +327,10 @@ int weights(Context& context) {
             basalt::kernels::mrope_table_set(context.tp->mrope);
         }
     }
-    if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
-        bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
+    if (context.adapters != nullptr) {   // a layer split's cards take their own layers' factors once the cut is known (sessions)
+        bool ok = true;
+        if (!*context.multi_gpu)
+            ok = context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
         for (const int d : o.peer_devices) {
             const basalt::core::OnDevice on(d);
             ok = ok && context.adapters->upload_experts(0, g.n_layers, err);

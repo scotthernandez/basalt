@@ -216,8 +216,10 @@ int sessions(Context& context) {
         if (context.adapters != nullptr) {
             // One cut over the cards: card 0 takes [0, split_at[0]) and each stage its [lb, le), so each card holds
             // only its own layers' factors (dense and expert), the embedding on card 0 and the head on the last stage.
+            int main_dev = 0;
+            (void) cudaGetDevice(&main_dev);
             std::vector<basalt::adapter::CardRange> cuts;
-            cuts.push_back({0, 0, split_at[0]});
+            cuts.push_back({main_dev, 0, split_at[0]});
             for (const auto& st : stages) cuts.push_back({st->dev, st->lb, st->le});
             if (!context.adapters->upload_for_cuts(cuts, g.n_layers, err)) {
                 basalt::log::error("basalt generate", "layer split: %s", err.c_str());
