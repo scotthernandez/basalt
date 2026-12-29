@@ -2,7 +2,10 @@
 #include "models/museglimmer/split.hpp"
 
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/places.hpp"
 
+#include "basalt/adapter/adapter.hpp"
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
@@ -103,6 +106,25 @@ model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, in
     return split_spec_of(pack, want, kv, cards, main, card, split_main_reserve(req), host);
 }
 
+bool apply_adapter_cuts(const Pack& pack, const model::LoadRequest& req, const model::GpuCards& cards,
+                        const model::SplitSpec& base, model::SplitSpec& spec, std::string& err) {
+    if (req.adapters.empty()) return true;
+    const Geometry& g = pack.geo;
+    for (int pass = 0; pass < 3; ++pass) {
+        const model::SplitCut cut = model::split_cut(cards, spec);
+        if (!cut.error.empty()) break;
+        std::vector<adapter::CardRange> ranges;
+        for (size_t i = 0; i < cut.first.size(); ++i)
+            ranges.push_back({cards.cards[i].device, cut.first[i], i + 1 < cut.first.size() ? cut.first[i + 1] : g.n_layers});
+        std::vector<uint64_t> per_card;
+        if (!adapter::cost_for_cuts(adapter_places(g), req.adapters, ranges, per_card, err)) return false;
+        for (size_t i = 0; i < per_card.size() && i < spec.fixed.size(); ++i) spec.fixed[i] = base.fixed[i] + per_card[i];
+        const model::SplitCut next = model::split_cut(cards, spec);
+        if (next.error.empty() && next.first == cut.first) break;
+    }
+    return true;
+}
+
 }  // namespace
 
 uint64_t split_main_reserve(const model::LoadRequest& req) {
@@ -112,20 +134,32 @@ uint64_t split_main_reserve(const model::LoadRequest& req) {
 int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards) {
     const int rows = verify_rows(pack, req, true);
     if (rows == kRows) return kRows;
-    const auto base = model::split_cut(cards, split_space(pack, req, want, kv, cards, kRows));
+    const model::SplitSpec base_raw = split_space(pack, req, want, kv, cards, kRows);
+    model::SplitSpec base_spec = base_raw;
+    std::string err;
+    (void) apply_adapter_cuts(pack, req, cards, base_raw, base_spec, err);
+    const auto base = model::split_cut(cards, base_spec);
     if (!base.error.empty()) return kRows;
     // More fixed scratch on the main card can round the same gpu-share to a different layer.
     // Size the wider buffers at the original boundary. An automatic cut stays free to retry.
     auto at = cards;
     if (!cards.given.empty()) at.diag_cut = base.first[1];
-    const auto wide = model::split_cut(at, split_space(pack, req, want, kv, cards, rows));
+    const model::SplitSpec wide_raw = split_space(pack, req, want, kv, cards, rows);
+    model::SplitSpec wide_spec = wide_raw;
+    err.clear();
+    (void) apply_adapter_cuts(pack, req, at, wide_raw, wide_spec, err);
+    const auto wide = model::split_cut(at, wide_spec);
     if (!wide.error.empty() || wide.first != base.first) return kRows;
     cards.diag_cut = at.diag_cut;
     return rows;
 }
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
-    return split_space(pack_, flags_, split_want_, kv_, c, split_rows_);
+    const model::SplitSpec base = split_space(pack_, flags_, split_want_, kv_, c, split_rows_);
+    model::SplitSpec spec = base;
+    std::string err;
+    if (!apply_adapter_cuts(pack_, flags_, c, base, spec, err)) return base;
+    return spec;
 }
 
 bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
@@ -234,7 +268,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const int stage_slots = kv_host_vmm ? 1 : 0;
     const bool pipe_on = cards.cards.size() == 2 && !cards.diag_same;
     const uint64_t pipe = pipe_on ? split_pipe_bytes(g, n, draft, pack.mx8) : 0;
-    const model::SplitSpec spec = split_space(pack, ask.req, want, kv, cards, rows);
+    model::SplitSpec spec = split_space(pack, ask.req, want, kv, cards, rows);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
@@ -248,6 +282,18 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;
+    }
+    // Adapter factors live on the card that runs their place, so their bytes move the cut they depend on: re-cut
+    // with each card's factor bytes in its fixed until the cut is stable (the ad_z scratch is already in `fixed`
+    // through adapter_rank; this adds the factors themselves, per card from its actual layer range).
+    if (!ask.req.adapters.empty()) {
+        const model::SplitSpec base = spec;
+        std::string err;
+        if (!apply_adapter_cuts(pack, ask.req, cards, base, spec, err)) {
+            p.why = "--adapter: " + err;
+            p.cards.clear();
+            return;
+        }
     }
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
