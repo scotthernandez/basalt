@@ -192,13 +192,15 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
             tickets = std::max(tickets, t);
         }
         if (g.n_head % 2 == 0 && g.n_kv % 2 == 0 && g.n_ff % 2 == 0) {
-            wg::Call tp[4];
+            wg::Call tp[5];
             for (wg::Call& x : tp) x.fmt = wg::Format::Nvfp4, x.rounds = true;
             tp[0].K = E, tp[0].m[0].rows = qd + kd;
             tp[1].K = qd / 2, tp[1].m[0].rows = E;
             tp[2].K = E, tp[2].m[0].rows = tp[2].m[1].rows = g.n_ff / 2, tp[2].n = 2, tp[2].epi = wg::Epilogue::SwiGLU;
             tp[3].K = g.n_ff / 2, tp[3].m[0].rows = E;
+            if (g.adapter_rank > 0) tp[4].K = E, tp[4].m[0].rows = g.n_ff / 2;   // gate or up alone, before an adapter's step
             for (const wg::Call& x : tp) {
+                if (x.K == 0) continue;
                 size_t p = 0, t = 0;
                 wg::workspace_need(x, p, t);
                 partial = std::max(partial, p);

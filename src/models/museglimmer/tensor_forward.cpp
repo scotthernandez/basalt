@@ -358,8 +358,16 @@ void Session::tensor_begin(int rank, int rows) {
     const int E = g_.n_embd;
     if (rank != 0) return tp_broadcast_recv(ts.sh1->x, ts.sh1->act, rows, E, ts.decode_link[1], ts.stream1);
     Shared& x = *x_;
-    const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+    if (adapted_ && m_.adapters()->touches(embed_place(g_))) {
+        const adapter::Bank& bank = *m_.adapters();
+        embed_tokens(m_, x.io, rows, x.tmp, stream_, false);
+        bk::adapter::embed_window(x.io, g_.n_vocab, {bank.slots(embed_place(g_), ts.devs[0]), x.tmp, E, E}, rows,
+                                  {x.io + 2 * x.R, 1, bank.stride()}, stream_);
+        bk::rms_norm_rows(x.tmp, m_.ones(), x.x, rows, E, g_.rms_eps, stream_);
+    } else {
+        const Mat& em = m_.embedding();
+        embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+    }
     wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
 }
@@ -374,6 +382,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     const int64_t kd = (int64_t) (g_.n_kv / 2) * g_.hd;
     const int64_t QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const int dev = ts.devs[rank];
     constexpr int64_t kWarmKeys = 8192;
 
     // a product of this card's half of a matrix, in whole rounds: half a matrix has few tiles for the card's blocks
@@ -396,6 +405,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     const LayerWeights& w = m_.layer(l, rank);
     const LayerShape& s = w.sh;
     wg::gemm(half(w.qgkv, x.qg, QG), x.act, rows, x.ws, st);
+    adapt(x, dev, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
     Prep p;
     p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
     p.pos = pos;
@@ -417,10 +427,23 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     a.tree = p.tree;
     attn_rows(a, qd, rows, st);
 
-    const TpEarly o = last(w.o, x.tmp, x.act);
-    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o);
+    if (touched(l, At::O)) {
+        wg::gemm(half(w.o, x.tmp, E), x.act, rows, x.ws, st);
+        adapt(x, dev, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+        tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, TpEarly{});
+    } else {
+        const TpEarly o = last(w.o, x.tmp, x.act);
+        tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o);
+    }
 
-    {
+    if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {
+        const int64_t F = w.gate.rows;
+        float* up = x.gu + (size_t) x.R * F;
+        wg::gemm(half(w.gate, x.gu, F), x.act, rows, x.ws, st);
+        wg::gemm(half(w.up, up, F), x.act, rows, x.ws, st);
+        adapt(x, dev, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, F, x.act, rows, st);
+        bk::swiglu_bf16(x.gu, up, x.act_h, rows, F, F, st);
+    } else {
         wg::Call c;
         c.fmt = wg::Format::Nvfp4, c.rounds = true;
         c.K = E;
@@ -431,7 +454,13 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         c.act_out = x.act_h;
         wg::gemm(c, x.act, rows, x.ws, st);
     }
-    const TpEarly down = last(w.down, x.mlp, x.act_h);
+    TpEarly down;
+    if (touched(l, At::Down)) {
+        wg::gemm(half(w.down, x.mlp, E), x.act_h, rows, x.ws, st);
+        adapt(x, dev, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
+    } else {
+        down = last(w.down, x.mlp, x.act_h);
+    }
 
     FfnEnd fe;
     fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
@@ -443,6 +472,12 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         fe.xn = x.xn;
     }
     tp_allreduce_ffn_end(fe, rows, E, link, st, down);
+    if (touched(l, At::Stream)) {
+        const adapter::Step on{place_of(l, At::Stream), x.x, E};
+        adapter::window(*m_.adapters(), dev, {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+        if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
+        else if (fe.act) wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
+    }
 
     for (int j = 0; rank == 0 && j < kTaps; ++j)
         if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
@@ -515,7 +550,7 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
     }
     {
         const core::OnDevice on(ts.devs[1]);
-        cudaMemcpyAsync(ts.sh1->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, ts.stream1);
+        cudaMemcpyAsync(ts.sh1->io, staged_h_, (size_t) (adapted_ ? 3 : 2) * x_->R * 4, cudaMemcpyHostToDevice, ts.stream1);
         if (tree)
             cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
     }
@@ -524,7 +559,8 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
+    const uint64_t load_key = (view_ ? (1ull << 63 | (uint64_t) rows) : shape) ^ (adapted_ ? (1ull << 62) : 0ull);
+    if (ts.loaded.insert(load_key).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";
             return false;
@@ -563,7 +599,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     const int32_t* pos[kTensorCards] = {};
     {
         const core::OnDevice on(ts.devs[0]);
-        pos[0] = tokens ? a.path[0]->tensor_embed(tokens, n, pos0, a.stream[0]) : a.path[0]->tensor_picture(pic, n, pos0, a.stream[0]);
+        pos[0] = tokens ? a.path[0]->tensor_embed(tokens, n, pos0, a.stream[0], adapter_) : a.path[0]->tensor_picture(pic, n, pos0, a.stream[0]);
         cudaEventRecord(a.packed[0], a.stream[0]);
         a.path[0]->tensor_attn_input(0, 0, n, a.stream[0]);
     }
@@ -597,24 +633,28 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     drafted = drafted && ds_;   // a picture's rows are the drafter's context too
     for (int l = 0; l < g_.n_layers; ++l) {
         const bool ends = kv_only && l + 1 == g_.n_layers && !(drafted && tap_after(l));   // the layer's rows have no reader
+        const bool has_o = adapter_ >= 0 && m_.adapters()->host(place_of(l, At::O), adapter_) != nullptr;
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);
             a.path[r]->tensor_attn(l, r, n, pos0, pos[r], (r == 0 ? caches_ : tensor_caches_)[(size_t) l], before.read[r][(size_t) l],
-                                   a.read[r][(size_t) l], ends, a.stream[r]);
+                                   a.read[r][(size_t) l], ends, a.stream[r], adapter_);
         }
         if (ends) break;
-        cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
+        if (has_o) cross(false, 0, 0, (size_t) n * row);
+        else cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
         ts.arrive(a, 0);
-        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st); });
+        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st, adapter_); });
         for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {   // a part crosses while the next one computes
             const int m = std::min(part, n - r0);
-            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp(l, r, r0, m, st); });
+            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp(l, r, r0, m, st, adapter_); });
             cross(false, i, (size_t) r0 * row, (size_t) m * row);
         }
         for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {
             ts.arrive(a, i);
             each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp_sum(l, r, r0, std::min(part, n - r0), st); });
         }
+        if (adapter_ >= 0 && m_.adapters()->host(place_of(l, At::Stream), adapter_) != nullptr)
+            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_stream(l, n, st, adapter_); });
         if (l + 1 < g_.n_layers) each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_input(l + 1, r, n, st); });
         const core::OnDevice on(ts.devs[0]);
         for (int j = 0; drafted && j < kTaps; ++j)

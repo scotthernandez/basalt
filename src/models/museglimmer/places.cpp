@@ -45,4 +45,22 @@ adapter::Places adapter_places(const Geometry& g) {
     return p;
 }
 
+std::vector<adapter::TensorRole> tensor_adapter_roles(const Geometry& g) {
+    using adapter::TensorRole;
+    std::vector<TensorRole> roles((size_t) embed_place(g) + 1, TensorRole::Replicated);
+    for (int l = 0; l < g.n_layers; ++l) {
+        roles[(size_t) place_of(l, At::Q)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::Gate)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::K)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::V)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::MlpGate)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::MlpUp)] = TensorRole::Column;
+        roles[(size_t) place_of(l, At::O)] = TensorRole::Row;
+        roles[(size_t) place_of(l, At::Down)] = TensorRole::Row;
+        roles[(size_t) place_of(l, At::Stream)] = TensorRole::Replicated;
+    }
+    roles[(size_t) embed_place(g)] = TensorRole::FirstRank;
+    return roles;
+}
+
 }  // namespace basalt::models::museglimmer

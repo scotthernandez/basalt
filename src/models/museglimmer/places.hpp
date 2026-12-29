@@ -2,6 +2,9 @@
 #pragma once
 
 #include "basalt/adapter/adapter.hpp"
+#include "basalt/adapter/tensor.hpp"
+
+#include <vector>
 
 namespace basalt::models::museglimmer {
 
@@ -14,5 +17,6 @@ inline int place_of(int layer, At at) { return layer * (int) At::kCount + (int) 
 int embed_place(const Geometry& g);
 
 adapter::Places adapter_places(const Geometry& g);
+std::vector<adapter::TensorRole> tensor_adapter_roles(const Geometry& g);
 
 }  // namespace basalt::models::museglimmer

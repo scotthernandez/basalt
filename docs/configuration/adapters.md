@@ -116,8 +116,8 @@ all replicas, not just requests for that adapter.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
-- **Muse Glimmer 1.5** takes adapters on one card or with `gpu-mode` `split`, on an NVFP4 or STQ pack. The gate, up and down projections
-  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack takes no adapter. There is no tensor mode for this model, so `gpu-mode` `tensor` is not a choice for it at all.
+- **Muse Glimmer 1.5** takes adapters on one card, with `gpu-mode` `split` (NVFP4 or STQ), or with `gpu-mode` `tensor` (2 cards, NVFP4 only). The gate, up and down projections
+  within a single MLP cannot mix STQ and NVFP4. An 8-bit pack takes no adapter. In `tensor` mode, column-parallel factors shard their outputs, row-parallel factors shard their inputs with a replicated B so each rank adds its partial product before the base all-reduce (no extra barrier; bias on rank 0 only), and the embedding stays on rank 0.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

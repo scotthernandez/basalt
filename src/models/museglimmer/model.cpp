@@ -431,6 +431,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     const auto upload_adapters = [&]() -> bool {
         if (adapters() == nullptr) return true;
+        if (tensor_) return bank_.upload_for_tensor({device_of(0), device_of(1)}, tensor_adapter_roles(g), err);
         std::vector<adapter::CardRange> cuts;
         for (int c = 0; c < cut_.cards(); ++c) cuts.push_back({device_of(c), cut_.begin(c), cut_.end(c)});
         return bank_.upload_for_cuts(cuts, g.n_layers, err);
@@ -557,6 +558,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (tensor_) {
         core::LoadPlan layer_reads;
         if (!place_layers(layer_reads)) return fail(err);
+        if (!upload_adapters()) return fail(err);
         reads.append(layer_reads);
         return tensor_fit(want, vision_extra, vision_modules);
     }

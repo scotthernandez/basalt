@@ -684,12 +684,19 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
 }
 
-const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st, int adapter) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int32_t* pos = stage(tokens, rows, pos0, st);
-    const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {
+        const adapter::Bank& bank = *m.adapters();
+        embed_tokens(m, io_, rows, tmp_, st, false);
+        bk::adapter::embed_chunk(io_, g.n_vocab, {bank.slots(at, device_) + (size_t) adapter * bank.stride(), tmp_, g.n_embd, g.n_embd}, rows, st);
+        bk::rms_norm_rows(tmp_, m.ones(), x_, rows, g.n_embd, g.rms_eps, st);
+    } else {
+        const Mat& em = m.embedding();
+        embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    }
     return pos;
 }
 
@@ -716,14 +723,23 @@ size_t PromptPath::outbox_bytes(bool attn, int rows) const {
 }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                             cudaEvent_t read, bool kv_only, cudaStream_t st) {
+                             cudaEvent_t read, bool kv_only, cudaStream_t st, int adapter) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
     const LayerShape& s = w.sh;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd, QG = 2 * qd + 2 * kd;
+    const auto has = [&](std::initializer_list<At> at) {
+        return adapter >= 0 && std::any_of(at.begin(), at.end(), [&](At a) { return m.adapters()->host(place_of(l, a), adapter) != nullptr; });
+    };
     fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+    if (has({At::Q, At::Gate, At::K, At::V})) {
+        stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
+        const adapter::Step qgkv[] = {{place_of(l, At::Q), qg_, QG}, {place_of(l, At::Gate), qg_ + qd, QG},
+                                      {place_of(l, At::K), qg_ + 2 * qd, QG}, {place_of(l, At::V), qg_ + 2 * qd + kd, QG}};
+        adapter::chunk(*m.adapters(), device_, adapter, qgkv, tmp_, adapter::Num::F32, adapter::Num::F32, rows, ad_z_, st);
+    }
     cudaStreamWaitEvent(st, before, 0);
     Prep p;
     p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
@@ -745,26 +761,73 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     }
     attn_prompt(a, rows, st);
     cudaEventRecord(read, st);
-    fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
+    if (has({At::O})) {
+        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, mlp_, E, false, st);
+        const adapter::Step o{place_of(l, At::O), mlp_, E};
+        adapter::chunk(*m.adapters(), device_, adapter, {&o, 1}, att_, adapter::Num::F32, adapter::Num::F32, rows, ad_z_, st);
+        bk::tp_pack_rows10(mlp_, outbox(false), rows, E, st);
+    } else {
+        fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
+    }
 }
 
-void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) {
+void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st, int adapter) {
+    using adapter::Num;
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
     const int E = g.n_embd;
     const int64_t F = w.gate.rows;
-    float* const y = mlp_ + (size_t) r0 * E;
-    fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-    fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, y, E, false, st);
-    bk::tp_pack_rows10(y, outbox(false) + (size_t) r0 * bk::tp_row10_bytes(E), rows, E, st);
+    const bool has_gu = adapter >= 0 && (m.adapters()->host(place_of(l, At::MlpGate), adapter) != nullptr ||
+                                         m.adapters()->host(place_of(l, At::MlpUp), adapter) != nullptr);
+    const bool has_down = adapter >= 0 && m.adapters()->host(place_of(l, At::Down), adapter) != nullptr;
+    if (!has_gu && !has_down) {
+        float* const y = mlp_ + (size_t) r0 * E;
+        fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, y, E, false, st);
+        bk::tp_pack_rows10(y, outbox(false) + (size_t) r0 * bk::tp_row10_bytes(E), rows, E, st);
+        return;
+    }
+    const int64_t room = (int64_t) cap() * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int64_t per_row = (has_gu ? (int64_t) E : 0) + 2 * F;
+    const int slice = (int) std::min<int64_t>(rows, room / per_row);
+    float* const xn = has_gu ? qp_ : nullptr;
+    float* const gate = qp_ + (has_gu ? (size_t) slice * E : 0);
+    float* const up = gate + (size_t) slice * F;
+    for (int t0 = 0; t0 < rows; t0 += slice) {
+        const int n = std::min(slice, rows - t0);
+        const float* x = x_ + (size_t) (r0 + t0) * E;
+        float* y = mlp_ + (size_t) (r0 + t0) * E;
+        fp4d::rms_norm_quantize_static(x, w.ffn_norm, g.rms_eps, n, E, w.in_gate_up, a4_, gs_, st);
+        fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, n, gate, F, false, st);
+        fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st);
+        if (has_gu) {
+            stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, E, xn, st);
+            const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}};
+            adapter::chunk(*m.adapters(), device_, adapter, gu, xn, Num::F32, Num::F32, n, ad_z_, st);
+        }
+        bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
+        fp4d::quantize_static(gate, n, F, F, w.in_down, a4d_, gsd_, st);
+        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st);
+        if (has_down) {
+            const adapter::Step dn{place_of(l, At::Down), y, E};
+            adapter::chunk(*m.adapters(), device_, adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+        }
+    }
+    bk::tp_pack_rows10(mlp_ + (size_t) r0 * E, outbox(false) + (size_t) r0 * bk::tp_row10_bytes(E), rows, E, st);
 }
 
-void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
+void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st, int adapter) {
     const Geometry& g = m_->geo();
     const LayerWeights& w = m_->layer(l, rank);
     const int E = g.n_embd;
+    if (adapter >= 0 && m_->adapters()->host(place_of(l, At::O), adapter) != nullptr) {
+        const uint8_t *mine = outbox(false), *other = inbox(false);
+        tp_sum_add_norm(x_, rank == 0 ? mine : other, rank == 0 ? other : mine, w.post_attn, g.post_eps, rows, E, st);
+        return;
+    }
     for (int h = 0; h < 2; ++h) {   // card 0's heads first on both cards, so both hold the same rows
         const Mat& o = w.o_half[h];
         const uint8_t* const in = h == rank ? outbox(true) : inbox(true);
@@ -781,6 +844,11 @@ void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t 
     const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
     tp_sum_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
                     E, st);
+}
+
+void PromptPath::tensor_stream(int l, int rows, cudaStream_t st, int adapter) {
+    const adapter::Step on{place_of(l, At::Stream), x_, m_->geo().n_embd};
+    adapter::chunk(*m_->adapters(), device_, adapter, {&on, 1}, x_, adapter::Num::F32, adapter::Num::F32, rows, ad_z_, st);
 }
 
 }  // namespace basalt::models::museglimmer

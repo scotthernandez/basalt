@@ -3,8 +3,11 @@
 #include "models/museglimmer/tensor.hpp"
 
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split.hpp"
+
+#include "basalt/adapter/adapter.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/card_link.hpp"
@@ -413,6 +416,12 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
     }
     if (!drafter || !draft_mlp_shared(g)) draft1_w = 0;
     if (drafter) main_only_w += drafter_card_bytes(pack) - draft1_w;
+    std::vector<uint64_t> ad_bytes;
+    if (!ask.req.adapters.empty() &&
+        !adapter::cost_for_tensor(adapter_places(g), ask.req.adapters, tensor_adapter_roles(g), kTensorCards, ad_bytes, fit_err)) {
+        p.why = "--adapter: " + fit_err;
+        return;
+    }
     const int64_t head0 = drafter ? draft_head_rows0(g) : 0;
     const uint64_t head1_w = head0 > 0 ? core::cuda_malloc_bytes(kernels::nvfp4p::bytes(g.vocab_rows() - head0, g.n_embd)) : 0;
     const uint64_t rope_w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
@@ -425,7 +434,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.role = i == 0 ? "main" : "tensor";
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
-        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
+        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w) +
+                    (i < (int) ad_bytes.size() ? ad_bytes[(size_t) i] : 0);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? main_shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
                                                       : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr, 0, 0, 0) +
