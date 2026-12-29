@@ -113,6 +113,7 @@ uint64_t decode_only_id(uint64_t base_id);
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err);
 
 struct CardRange;  ///< cuts.hpp: one card's [first, last) layers
+enum class TensorRole;  ///< tensor.hpp: how a place is split across tensor-parallel ranks
 
 /// Per-card adapter factor bytes for a layer cut: `out[c]` is what the bank uploads on card `c` — its dense slab
 /// (places `place_on_card` puts there: its layers, the embedding on card 0, a head on the last card), its experts
@@ -120,6 +121,12 @@ struct CardRange;  ///< cuts.hpp: one card's [first, last) layers
 /// dense + experts, plus one table per card past the first. Empty when `named` is empty.
 bool cost_for_cuts(const Places& places, const std::vector<Named>& named, const std::vector<CardRange>& cuts,
                    std::vector<uint64_t>& out, std::string& err);
+
+/// Per-rank adapter factor bytes for a tensor-parallel group of `ranks` cards under `roles` (one per place in
+/// `places`). Column places shard B's outputs; row places shard A's inputs, keep B whole, and keep bias on rank 0;
+/// replicated places stay whole on every rank; first-rank places stay on rank 0. Empty `named` yields zero bytes per rank.
+bool cost_for_tensor(const Places& places, const std::vector<Named>& named, const std::vector<TensorRole>& roles,
+                     int ranks, std::vector<uint64_t>& out, std::string& err);
 
 /// y += what `f` adds to one expert's output for its down input h (FP32), on the CPU: `f` is the factors at `p`, `expert` its number.
 void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y);

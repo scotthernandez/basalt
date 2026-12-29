@@ -14,9 +14,8 @@ void window(const Bank& bank, int device, std::span<const Step> steps, const voi
     if (steps.size() > (size_t) ka::kMaxDests) throw std::invalid_argument("adapter: too many places for one input");
     for (const Step& s : steps) {
         if (!bank.touches(s.place)) continue;
-        const Place& p = bank.places().list[(size_t) s.place];
-        in = p.in;
-        dests[n++] = {bank.slots(s.place, device), s.y, s.ld, p.out};
+        in = bank.in_dim(s.place, device);
+        dests[n++] = {bank.slots(s.place, device), s.y, s.ld, bank.out_dim(s.place, device)};
         rank = std::max(rank, bank.rank(s.place));
     }
     if (n > 0) ka::window(x, x_num, in, in, dests, n, y_num, rows, {adapter, div, bank.stride()}, {z, rank}, stream);
@@ -31,9 +30,8 @@ void chunk(const Bank& bank, int device, int adapter, std::span<const Step> step
     for (const Step& s : steps) {
         const Factors* f = bank.host(s.place, adapter);
         if (f == nullptr) continue;
-        const Place& p = bank.places().list[(size_t) s.place];
-        in = p.in;
-        dests[n++] = {bank.slots(s.place, device) + (size_t) adapter * (size_t) bank.stride(), s.y, s.ld, p.out};
+        in = bank.in_dim(s.place, device);
+        dests[n++] = {bank.slots(s.place, device) + (size_t) adapter * (size_t) bank.stride(), s.y, s.ld, bank.out_dim(s.place, device)};
         rank = std::max(rank, f->rank);
     }
     if (n > 0) ka::chunk(x, x_num, in, in, dests, n, y_num, rows, {z, rank}, stream);

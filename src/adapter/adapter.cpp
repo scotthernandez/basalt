@@ -2,6 +2,7 @@
 #include "steps.hpp"
 
 #include "basalt/adapter/cuts.hpp"
+#include "basalt/adapter/tensor.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/adapter.hpp"
@@ -511,6 +512,51 @@ bool cost_for_cuts(const Places& places, const std::vector<Named>& named, const 
         if (dense[c] > 0) out[c] += core::cuda_malloc_bytes(dense[c]);
         if (experts[c] > 0) out[c] += core::cuda_malloc_bytes(experts[c]);
         out[c] += table;
+    }
+    return true;
+}
+
+bool cost_for_tensor(const Places& places, const std::vector<Named>& named, const std::vector<TensorRole>& roles,
+                     int ranks, std::vector<uint64_t>& out, std::string& err) {
+    if (ranks <= 0) {
+        err = "adapters: a tensor group of " + std::to_string(ranks) + " ranks";
+        return false;
+    }
+    if (roles.size() != places.list.size()) {
+        err = "adapters: tensor role count does not match model places";
+        return false;
+    }
+    out.assign((size_t) ranks, 0);
+    if (named.empty()) return true;
+    std::vector<uint64_t> dense((size_t) ranks, 0);
+    for (const Named& n : named) {
+        if (!detail::with_files(n.files, places, err, [&](const std::map<int, detail::Sum>& sums) {
+                for (const auto& [at, m] : sums) {
+                    const Place& p = places.list[(size_t) at];
+                    const uint64_t u = detail::size_of(m.type);
+                    const uint64_t R = (uint64_t) m.rank;
+                    for (int r = 0; r < ranks; ++r) {
+                        TensorShard shard;
+                        std::string serr;
+                        detail::require(tensor_shard(p, roles[(size_t) at], r, ranks, shard, serr), serr);
+                        if (!shard.present) continue;
+                        const uint64_t a_bytes = R * (uint64_t) shard.a_in * u;
+                        const uint64_t b_bytes = R * (uint64_t) shard.b_out * u;
+                        const uint64_t bias_bytes = (m.bias && shard.bias) ? (uint64_t) shard.bias_out * 4 : 0;
+                        dense[(size_t) r] += (R > 0 ? detail::slab_aligned(a_bytes) + detail::slab_aligned(b_bytes) : 0) +
+                                             (bias_bytes > 0 ? detail::slab_aligned(bias_bytes) : 0);
+                    }
+                }
+            }))
+            return false;
+    }
+    const uint64_t table = !places.list.empty()
+                               ? core::cuda_malloc_bytes((uint64_t) named.size() * (uint64_t) places.list.size() *
+                                                         sizeof(kernels::adapter::Factors))
+                               : 0;
+    for (int r = 0; r < ranks; ++r) {
+        if (dense[(size_t) r] > 0) out[(size_t) r] += core::cuda_malloc_bytes(dense[(size_t) r]);
+        out[(size_t) r] += table;
     }
     return true;
 }

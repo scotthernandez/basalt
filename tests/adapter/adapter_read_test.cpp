@@ -6,6 +6,7 @@
 //   4. damaged files: every truncation of the headers and random changes to them end in an error or a sound adapter.
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/adapter/cuts.hpp"
+#include "basalt/adapter/tensor.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/adapter.hpp"
@@ -408,6 +409,31 @@ int main() {
                   "cost_for_cuts: one cut is cost()");
             check(ad::cost_for_cuts(places, {}, {{0, 0, 1}, {1, 1, 2}}, per_card, err) && per_card.size() == 2 && per_card[0] == 0 && per_card[1] == 0,
                   "cost_for_cuts: no adapters, no bytes");
+        }
+        {   // cost_for_tensor: column splits B (Q), row splits A and keeps B whole (Z->H), FirstRank head on rank 0 only.
+            std::vector<ad::TensorRole> roles(places.list.size(), ad::TensorRole::Replicated);
+            roles[kQkv] = ad::TensorRole::Column;
+            roles[kOut] = ad::TensorRole::Row;
+            roles[kEmbed] = ad::TensorRole::FirstRank;
+            roles[kHead] = ad::TensorRole::FirstRank;
+            const uint64_t table = basalt::core::cuda_malloc_bytes((uint64_t) places.list.size() * sizeof(basalt::kernels::adapter::Factors));
+            const auto aligned = [](uint64_t n) { return (n + 255) & ~(uint64_t) 255; };
+            // kQkv: BF16 (u=2), R=2, H=24, Q=16 -> rank r gets A(2*24*2=96) + B(2*8*2=32)
+            const uint64_t q_slab = aligned(R * H * 2) + aligned(R * (Q / 2) * 2);
+            // kOut: F16 (u=2), R=2, Z=12, H=24 -> rank r gets A(2*6*2=24) + B(2*24*2=96)
+            const uint64_t o_slab = aligned(R * (Z / 2) * 2) + aligned(R * H * 2);
+            // kHead: F32 (u=4), R=2, H=24, V=64 -> rank 0 only
+            const uint64_t h_slab = aligned(R * H * 4) + aligned(R * V * 4);
+            std::vector<uint64_t> per_rank;
+            check(ad::cost_for_tensor(places, one_named, roles, 2, per_rank, err) && per_rank.size() == 2 &&
+                      per_rank[0] == basalt::core::cuda_malloc_bytes(q_slab + o_slab + h_slab) + table &&
+                      per_rank[1] == basalt::core::cuda_malloc_bytes(q_slab + o_slab) + table &&
+                      per_rank[0] > per_rank[1],
+                  "cost_for_tensor: column halves B, row halves A, first-rank head on rank 0 only");
+            check(ad::cost_for_tensor(places, one_named, roles, 1, per_rank, err) && per_rank.size() == 1 && per_rank[0] == slab_c.dense,
+                  "cost_for_tensor: one rank matches cost()");
+            check(ad::cost_for_tensor(places, {}, roles, 2, per_rank, err) && per_rank.size() == 2 && per_rank[0] == 0 && per_rank[1] == 0,
+                  "cost_for_tensor: no adapters, no bytes");
         }
         const std::vector<T> bf_f32_st = {
             {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq, F32}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, F32},

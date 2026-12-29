@@ -7,6 +7,7 @@
 
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/adapter/cuts.hpp"
+#include "basalt/adapter/tensor.hpp"
 #include "basalt/kernels/adapter.hpp"
 
 #include <map>
@@ -35,6 +36,9 @@ public:
     /// embedding on card 0, a head on the last card), then each card checked with `holds` for its part. An empty cut
     /// uploads nothing. Before any graph is captured there.
     bool upload_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, std::string& err);
+    /// Every adapter's factors once per rank of a tensor-parallel group (`devices[r]` is rank r), sliced according to
+    /// `roles` (one per place in `places()`), then each rank checked with `holds_on_tensor`. Refuses routed-expert factors.
+    bool upload_for_tensor(const std::vector<int>& devices, const std::vector<TensorRole>& roles, std::string& err);
     /// Release all per-card adapter factor allocations (e.g. before retrying a moved split cut).
     void clear_cards();
 
@@ -43,6 +47,8 @@ public:
     bool holds(int64_t first, int64_t last, bool experts, std::string& err) const;
     /// Whether every card of `cuts` over `n_layers` holds its assigned adapter factors (and routed experts when `experts`).
     bool holds_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, bool experts, std::string& err) const;
+    /// Whether every rank in `devices` holds its tensor-sharded adapter factors under `roles`.
+    bool holds_for_tensor(const std::vector<int>& devices, const std::vector<TensorRole>& roles, std::string& err) const;
 
     /// The adapter of a request that names `name` (empty: names none).
     int find(const std::string& name) const;
@@ -55,6 +61,9 @@ public:
     const kernels::adapter::Factors* slots(int place, int device) const;
     /// The table's entry of an adapter that has factors at `place` (host()). Throws on a card without them.
     kernels::adapter::Factors on_card(int place, int adapter, int device) const;
+    /// Per-card (possibly tensor-sharded) input and output widths for `place` on `device`. Throws on a card without a table.
+    int in_dim(int place, int device) const;
+    int out_dim(int place, int device) const;
     int stride() const { return (int) places_.list.size(); }
     /// The highest rank an adapter has at `place`; 0: none has factors there. `biased`: one adds a constant.
     int rank(int place) const { return ranks_[(size_t) place]; }
@@ -69,17 +78,25 @@ public:
     const Factors* host(int place, int adapter) const;
 
 private:
+    struct PlaceDims {
+        int in = 0, out = 0;
+    };
     struct Card {
         kernels::adapter::Factors* table = nullptr;
         std::vector<kernels::adapter::Factors> rows;   ///< the table as uploaded
+        std::vector<PlaceDims> dims;                   ///< per-place (in, out) held on this card
         std::vector<void*> owned;
     };
     bool place(Card& card, int device, bool experts, int64_t first, int64_t last, int card_index, int cards,
                std::string& err);
+    bool place_tensor(Card& card, int device, int rank, int ranks, const std::vector<TensorRole>& roles,
+                      std::string& err);
     /// `holds` on `device` for the part of a cut `card_index` of `cards` runs: only the places `place_on_card` gives
     /// that card, so a later card is not asked for the embedding.
     bool holds_on(int device, int64_t first, int64_t last, bool experts, int card_index, int cards,
                   std::string& err) const;
+    bool holds_on_tensor(int device, int rank, int ranks, const std::vector<TensorRole>& roles,
+                         std::string& err) const;
     Places places_;
     std::vector<std::string> names_;
     std::vector<Adapter> adapters_;
